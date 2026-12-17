@@ -1,0 +1,73 @@
+name: Publish ShanhaiPet v0.12.2-rc7
+on:
+  push:
+    branches:
+      - codex/release-v0.12.2-rc7
+permissions:
+  contents: write
+concurrency: shanhaipet-rc7
+jobs:
+  release:
+    if: github.repository == 'LottieAntonio/ShanhaiPet' && github.actor == 'LottieAntonio'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: LottieAntonio/ShanhaiPet
+      TAG: v0.12.2-rc7
+      TARGET: 71cc97574cbc302ba07775c5044775ae48da2e45
+    steps:
+      - name: Check release notes and known SHA-256 values
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/git/blobs/02f4acf962c4f0d4cc7de283a6f22436fe1674cd" --jq .content | base64 -d > RELEASE.md
+          gh api "repos/$GH_REPO/git/blobs/0df064388d370e729cc762b8ab6a0a4a0efee91d" --jq .content | base64 -d > SHA256SUMS.txt
+          cat > verified.txt <<'CHECKSUMS'
+          d573d9c6798d711ce0d5ffccbf644eea42f51d4f58bd95c3296413fff7c0cba8  ShanhaiPet-Godot-0.12.2-rc7-macOS-universal-notarized.zip
+          1548d6765d19812dc2b537f9140614022c8c616c103c6a6235640464ce4d7ea4  ShanhaiPet-Godot-0.12.2-rc7-Windows-x64.zip
+          CHECKSUMS
+          cmp verified.txt SHA256SUMS.txt
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$TARGET"
+          gh api "repos/$GH_REPO/git/trees/$GITHUB_SHA" --jq '.tree[].path' > paths.txt
+      - name: Assemble and validate both release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! grep -qxF release-parts.json paths.txt; then
+            echo "Preflight complete. Waiting for release manifest."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/contents/release-parts.json?ref=$GITHUB_SHA" --jq .content | base64 -d > release-parts.json
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
+          parts = json.loads(pathlib.Path("release-parts.json").read_text())
+          for line in pathlib.Path("verified.txt").read_text().splitlines():
+              digest, name = line.split()
+              with open(name, "wb") as out:
+                  for sha in parts[name]:
+                      if not re.fullmatch("[a-f0-9]{40}",sha):
+                          raise ValueError("Bad blob ID")
+                      chunk = subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json",f"repos/{os.environ['GH_REPO']}/git/blobs/{sha}"])
+                      out.write(chunk)
+              if hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest() != digest:
+                  raise ValueError("Invalid digest: "+name)
+          PY
+          sha256sum --check SHA256SUMS.txt
+          for file in *.zip; do unzip -tq "$file"; done
+          touch ready
+      - name: Publish verified attachments as a pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -e ready || exit 0
+          gh api "repos/$GH_REPO/releases" --jq '.[].tag_name' > tags.txt
+          if grep -qxF "$TAG" tags.txt; then
+            echo "Release already exists. Will not replace it."
+            exit 1
+          fi
+          gh release create "$TAG" --target "$TARGET" --prerelease --draft --title "山海灵禽 · 青羽 $TAG" --notes-file RELEASE.md *.zip SHA256SUMS.txt
+          gh release view "$TAG" --json assets --jq '.assets[] | [.name, .size] | @tsv' | sort > uploaded.tsv
+          for f in *.zip SHA256SUMS.txt; do printf '%s\t%s\n' "$f" "$(stat -c%s "$f")"; done | sort > expected.tsv
+          cmp expected.tsv uploaded.tsv
+          gh release edit "$TAG" --draft=false --prerelease --target "$TARGET"
